@@ -35,6 +35,7 @@ const (
 	geminiDelayRange         = 2 * time.Second
 	geminiMaxAttempts        = 3
 	geminiRetryBackoff       = time.Second
+	geminiRequestTimeout     = 2 * time.Minute
 	defaultGeminiModel       = "gemini-4-hydrogen"
 	defaultGeminiSearchModel = "gemini-2.5-flash-lite"
 )
@@ -338,7 +339,7 @@ func classifyGeminiError(err error) (agentbus.Health, agentbus.Quota, string) {
 			return agentbus.HealthDegraded, agentbus.QuotaUnknown, agentbus.ErrOther
 		}
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	if isGeminiTimeout(err) {
 		return agentbus.HealthDegraded, agentbus.QuotaUnknown, agentbus.ErrTimeout
 	}
 	var netErr net.Error
@@ -879,6 +880,8 @@ func (a *GeminiAgent) callLLM(ctx context.Context, systemPrompt, userPrompt, sea
 		a.publishStatus(agentbus.HealthDown, agentbus.QuotaUnknown, agentbus.ErrConfig, "GEMINI_API_KEY is not set")
 		return "", errors.New("GEMINI_API_KEY is not set")
 	}
+	ctx, cancel := context.WithTimeout(ctx, geminiRequestTimeout)
+	defer cancel()
 
 	reqData := GeminiRequest{
 		SystemInstruction: &GeminiContent{
@@ -901,11 +904,11 @@ func (a *GeminiAgent) callLLM(ctx context.Context, systemPrompt, userPrompt, sea
 				a.publishStatus(agentbus.HealthOK, agentbus.QuotaOK, agentbus.ErrNone, "answered by "+a.searchModel)
 				return reply, nil
 			}
-			if ctx.Err() != nil {
-				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-					a.publishClassified(ctx.Err())
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				if errors.Is(ctxErr, context.DeadlineExceeded) {
+					a.publishClassified(ctxErr)
 				}
-				return "", ctx.Err()
+				return "", ctxErr
 			}
 			log.Printf("GeminiAgent.callLLM: search request on %s FAILED, falling back to %s without tools: %v", a.searchModel, a.model, err)
 			reqData.SystemInstruction.Parts[0].Text += "\n\nПримечание: поиск в интернете сейчас недоступен, ответь только по тем данным, в которых уверен, и честно скажи, если актуальной информации нет."
@@ -913,18 +916,24 @@ func (a *GeminiAgent) callLLM(ctx context.Context, systemPrompt, userPrompt, sea
 	}
 
 	reqData.Tools = nil
-	return a.generateContentWithFallback(ctx, reqData)
+	reply, err := a.generateContentWithFallback(ctx, reqData)
+	if err != nil && !errors.Is(err, context.Canceled) {
+		a.publishClassified(err)
+	}
+	return reply, err
 }
 
-// generateContentWithFallback retries transient Google failures (503 and
-// friends) and, when the configured model stays unavailable, repeats the
-// request on each fallback model in turn.
+// generateContentWithFallback retries transient failures and moves directly to
+// the next model on a request timeout, while the overall context is still active.
 func (a *GeminiAgent) generateContentWithFallback(ctx context.Context, reqData GeminiRequest) (string, error) {
 	models := append([]string{a.model}, a.fallbackModels...)
 
 	var lastErr error
 	for _, model := range models {
 		for attempt := 0; attempt < a.maxAttempts; attempt++ {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return "", ctxErr
+			}
 			reply, err := a.executeGenerateContentWithModel(ctx, model, reqData)
 			if err == nil {
 				if model != a.model {
@@ -937,13 +946,13 @@ func (a *GeminiAgent) generateContentWithFallback(ctx context.Context, reqData G
 			}
 			lastErr = err
 
-			if errors.Is(err, context.Canceled) {
-				return "", err
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return "", ctxErr
 			}
 
-			if errors.Is(err, context.DeadlineExceeded) {
-				a.publishClassified(err)
-				return "", err
+			if isGeminiTimeout(err) {
+				log.Printf("GeminiAgent.callLLM: model %s timed out, switching to next model", model)
+				break
 			}
 
 			if isModelUnavailableGeminiError(err) {
@@ -957,7 +966,6 @@ func (a *GeminiAgent) generateContentWithFallback(ctx context.Context, reqData G
 			}
 
 			if !isRetryableGeminiError(err) {
-				a.publishClassified(err)
 				return "", err
 			}
 
@@ -970,7 +978,6 @@ func (a *GeminiAgent) generateContentWithFallback(ctx context.Context, reqData G
 			}
 		}
 	}
-	a.publishClassified(lastErr)
 	return "", lastErr
 }
 
@@ -1008,6 +1015,11 @@ type geminiAPIError struct {
 
 func (e *geminiAPIError) Error() string {
 	return fmt.Sprintf("google API error (status %d): %s", e.StatusCode, e.Body)
+}
+
+func isGeminiTimeout(err error) bool {
+	var netErr net.Error
+	return errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout())
 }
 
 // isRetryableGeminiError reports whether repeating the same request may help:

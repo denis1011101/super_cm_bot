@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	_ "unsafe"
 
@@ -1545,8 +1547,60 @@ func TestGeminiAgentEmptyCandidatesArray_FallsBack(t *testing.T) {
 	}
 }
 
-// TestGeminiAgentDeadlineExceeded_ReportsToStatusBus verifies that when a context
-// timeout occurs, the agent publishes TIMEOUT status on the status bus and halts.
+func TestGeminiAgentModelTimeoutMovesToNextFallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var models []string
+		client := &http.Client{
+			Timeout: 30 * time.Second,
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				model := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1beta/models/"), ":generateContent")
+				models = append(models, model)
+				if model != "gemini-3.6-flash" {
+					<-r.Context().Done()
+					return nil, r.Context().Err()
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"parts":[{"text":"ответ запасной модели"}]}}]}`))}, nil
+			}),
+		}
+		agent := app.NewGeminiAgentWithConfig(app.GeminiAgentConfig{
+			Client:         client,
+			APIKey:         "test-key",
+			Model:          "gemini-3.8-flash",
+			FallbackModels: []string{"gemini-4-hydrogen", "gemini-3.6-flash"},
+		})
+		reply, err := geminiAgentCallLLM(agent, context.Background(), "system", "user", "user", false)
+		if err != nil || reply != "ответ запасной модели" {
+			t.Fatalf("reply = %q, error = %v", reply, err)
+		}
+		if got := strings.Join(models, ","); got != "gemini-3.8-flash,gemini-4-hydrogen,gemini-3.6-flash" {
+			t.Fatalf("model attempts = %s", got)
+		}
+	})
+}
+
+func TestGeminiAgentOverallDeadlineStopsPool(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		attempts := 0
+		client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			attempts++
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		})}
+		agent := app.NewGeminiAgentWithConfig(app.GeminiAgentConfig{
+			Client:         client,
+			APIKey:         "test-key",
+			Model:          "gemini-3.8-flash",
+			FallbackModels: []string{"gemini-4-hydrogen"},
+		})
+		start := time.Now()
+		_, err := geminiAgentCallLLM(agent, context.Background(), "system", "user", "user", false)
+		if !errors.Is(err, context.DeadlineExceeded) || attempts != 1 || time.Since(start) != 2*time.Minute {
+			t.Fatalf("overall deadline returned %v after %v and %d attempts", err, time.Since(start), attempts)
+		}
+	})
+}
+
+// TestGeminiAgentDeadlineExceeded_ReportsToStatusBus covers the case where every model times out.
 func TestGeminiAgentDeadlineExceeded_ReportsToStatusBus(t *testing.T) {
 	db := setupGeminiDB(t)
 
