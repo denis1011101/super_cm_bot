@@ -25,6 +25,11 @@ cp .env_example .env
 # ENVIRONMENT defaults to production; use development for local testing
 ```
 
+To configure reserve Gemini credentials, set `GEMINI_API_KEYS=primary_key,reserve_key`
+in `.env`. A populated list takes precedence over `GEMINI_API_KEY`. When a key
+hits a daily quota, the bot tries the next key for that model. Keys from the same
+Google Cloud project share the quota.
+
 ## Run
 
 1. Run the bot:
@@ -89,5 +94,7 @@ A release is a tag `vX.Y.Z` on `main` plus a GitHub Release with the `bot` binar
 The release is refused unless the latest Go CI run on that commit is green.
 
 Deploy: `scripts/restart_bot.sh` (cron) downloads `bot` from `releases/latest`, verifies it against `bot.sha256` and restarts the bot only when the checksum differs from the installed binary. A plain push to `main` deploys nothing.
+
+When a release binary starts, the bot announces its tag in `SPECIFIC_CHAT_ID` once. The database tracks sent announcements across restarts.
 
 Before the first release-based deploy, update `scripts/restart_bot.sh` on the server manually (`git pull` or copy the file), because cron runs the local copy of the script.

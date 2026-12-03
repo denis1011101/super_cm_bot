@@ -30,6 +30,9 @@ import (
 // not just been idle between replies.
 const agentBusTTL = 15 * time.Minute
 
+// releaseTag is set by the release build.
+var releaseTag string
+
 // klewoRe матчит паттерн "@юзер клево/клёво" с необязательными знаками препинания в конце
 var klewoRe = regexp.MustCompile(`@\S+\s+кл[её]во[!?]?`)
 
@@ -134,6 +137,10 @@ func main() {
 			log.Fatalf("Failed to register development user: %v", err)
 		}
 		log.Printf("Ensured development user %d (%s)", devUserID, devUserName)
+	}
+
+	if err := app.AnnounceRelease(db, bot, specificChatID, releaseTag); err != nil {
+		log.Printf("Release announcement failed: %v", err)
 	}
 
 	// Свои реплики бот должен видеть в контексте Gemini, хоть и не отвечает на них

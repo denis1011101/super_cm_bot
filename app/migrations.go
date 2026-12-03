@@ -113,6 +113,18 @@ var migrations = []Migration{
 			WHERE registered_at IS NULL;
 			`,
 	},
+	{
+		ID:   8,
+		Name: "create_release_announcements_table",
+		SQL: `
+			CREATE TABLE IF NOT EXISTS release_announcements (
+				bot_id INTEGER NOT NULL,
+				chat_id INTEGER NOT NULL,
+				tag TEXT NOT NULL,
+				PRIMARY KEY (bot_id, chat_id, tag)
+			);
+			`,
+	},
 }
 
 // RunMigrations выполняет миграции, которые еще не были применены

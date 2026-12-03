@@ -109,6 +109,8 @@ jobs:
       # go-sqlite3 требует CGO, build.sh это проверяет. upx на раннере нет,
       # build.sh молча пропускает сжатие.
       - name: Build binary
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.next }}
         run: |
           ./scripts/build.sh
           sha256sum bot | tee bot.sha256

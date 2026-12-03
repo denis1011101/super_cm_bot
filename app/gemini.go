@@ -76,6 +76,7 @@ type GeminiAgentConfig struct {
 	SearchModel        string
 	DisableSearch      bool
 	APIKey             string
+	APIKeys            []string // Ordered keys. A nonempty list takes precedence over APIKey.
 	APIBaseURL         string
 	MemoryWindow       time.Duration
 	MemoryLimit        int
@@ -127,7 +128,7 @@ type GeminiAgent struct {
 	model          string
 	fallbackModels []string
 	searchModel    string
-	apiKey         string
+	apiKeys        []string
 	apiBaseURL     string
 	memoryWindow   time.Duration
 	memoryLimit    int
@@ -164,6 +165,7 @@ func NewGeminiAgent(db *sql.DB, bot *tgbotapi.BotAPI) *GeminiAgent {
 		SearchModel:    searchModel,
 		DisableSearch:  disableSearch,
 		APIKey:         os.Getenv("GEMINI_API_KEY"),
+		APIKeys:        strings.Split(os.Getenv("GEMINI_API_KEYS"), ","),
 	})
 }
 
@@ -222,7 +224,7 @@ func NewGeminiAgentWithConfig(cfg GeminiAgentConfig) *GeminiAgent {
 		model:            model,
 		fallbackModels:   fallbackModels,
 		searchModel:      searchModel,
-		apiKey:           cfg.APIKey,
+		apiKeys:          normalizeGeminiAPIKeys(cfg.APIKeys, cfg.APIKey),
 		apiBaseURL:       apiBaseURL,
 		memoryWindow:     memoryWindow,
 		memoryLimit:      memoryLimit,
@@ -876,12 +878,14 @@ type GeminiResponse struct {
 }
 
 func (a *GeminiAgent) callLLM(ctx context.Context, systemPrompt, userPrompt, searchQuery string, useSearch bool) (string, error) {
-	if a.apiKey == "" {
-		a.publishStatus(agentbus.HealthDown, agentbus.QuotaUnknown, agentbus.ErrConfig, "GEMINI_API_KEY is not set")
-		return "", errors.New("GEMINI_API_KEY is not set")
+	if len(a.apiKeys) == 0 {
+		const missingKey = "configure GEMINI_API_KEY or GEMINI_API_KEYS"
+		a.publishStatus(agentbus.HealthDown, agentbus.QuotaUnknown, agentbus.ErrConfig, missingKey)
+		return "", errors.New(missingKey)
 	}
 	ctx, cancel := context.WithTimeout(ctx, geminiRequestTimeout)
 	defer cancel()
+	keys := &geminiKeyRotation{exhausted: make(map[geminiKeyRoute]error)}
 
 	reqData := GeminiRequest{
 		SystemInstruction: &GeminiContent{
@@ -898,7 +902,7 @@ func (a *GeminiAgent) callLLM(ctx context.Context, systemPrompt, userPrompt, sea
 			log.Printf("GeminiAgent.callLLM: search adapter error: %v", err)
 		} else if searchReq != nil && len(searchReq.Tools) > 0 {
 			reqData.Tools = searchReq.Tools
-			reply, err := a.executeGenerateContentWithModel(ctx, a.searchModel, reqData)
+			reply, err := a.generateContentForModel(ctx, a.searchModel, reqData, keys, false)
 			if err == nil {
 				log.Printf("GeminiAgent.callLLM: answered by search model %s", a.searchModel)
 				a.publishStatus(agentbus.HealthOK, agentbus.QuotaOK, agentbus.ErrNone, "answered by "+a.searchModel)
@@ -916,66 +920,48 @@ func (a *GeminiAgent) callLLM(ctx context.Context, systemPrompt, userPrompt, sea
 	}
 
 	reqData.Tools = nil
-	reply, err := a.generateContentWithFallback(ctx, reqData)
+	reply, err := a.generateContentWithFallback(ctx, reqData, keys)
 	if err != nil && !errors.Is(err, context.Canceled) {
 		a.publishClassified(err)
 	}
 	return reply, err
 }
 
-// generateContentWithFallback retries transient failures and moves directly to
-// the next model on a request timeout, while the overall context is still active.
-func (a *GeminiAgent) generateContentWithFallback(ctx context.Context, reqData GeminiRequest) (string, error) {
+func (a *GeminiAgent) generateContentWithFallback(ctx context.Context, reqData GeminiRequest, keys *geminiKeyRotation) (string, error) {
 	models := append([]string{a.model}, a.fallbackModels...)
 
 	var lastErr error
 	for _, model := range models {
-		for attempt := 0; attempt < a.maxAttempts; attempt++ {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return "", ctxErr
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
+		reply, err := a.generateContentForModel(ctx, model, reqData, keys, true)
+		if err == nil {
+			if model != a.model {
+				log.Printf("GeminiAgent.callLLM: answered by fallback model %s (primary %s)", model, a.model)
+			} else {
+				log.Printf("GeminiAgent.callLLM: answered by model %s", model)
 			}
-			reply, err := a.executeGenerateContentWithModel(ctx, model, reqData)
-			if err == nil {
-				if model != a.model {
-					log.Printf("GeminiAgent.callLLM: answered by fallback model %s (primary %s)", model, a.model)
-				} else {
-					log.Printf("GeminiAgent.callLLM: answered by model %s", model)
-				}
-				a.publishStatus(agentbus.HealthOK, agentbus.QuotaOK, agentbus.ErrNone, "answered by "+model)
-				return reply, nil
-			}
-			lastErr = err
+			a.publishStatus(agentbus.HealthOK, agentbus.QuotaOK, agentbus.ErrNone, "answered by "+model)
+			return reply, nil
+		}
+		lastErr = err
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
 
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return "", ctxErr
-			}
-
-			if isGeminiTimeout(err) {
-				log.Printf("GeminiAgent.callLLM: model %s timed out, switching to next model", model)
-				break
-			}
-
-			if isModelUnavailableGeminiError(err) {
-				log.Printf("GeminiAgent.callLLM: model %s unavailable (404), switching to next model: %v", model, err)
-				break
-			}
-
-			if errors.Is(err, errEmptyGeminiResponse) {
-				log.Printf("GeminiAgent.callLLM: model %s returned empty response, switching to next model", model)
-				break
-			}
-
-			if !isRetryableGeminiError(err) {
-				return "", err
-			}
-
-			log.Printf("GeminiAgent.callLLM: %s attempt %d/%d failed: %v", model, attempt+1, a.maxAttempts, err)
-			if attempt == a.maxAttempts-1 {
-				break
-			}
-			if err := sleepWithContext(ctx, a.retryDelay(attempt)); err != nil {
-				return "", err
-			}
+		switch {
+		case isGeminiTimeout(err):
+			log.Printf("GeminiAgent.callLLM: model %s timed out, switching to next model", model)
+		case isModelUnavailableGeminiError(err):
+			log.Printf("GeminiAgent.callLLM: model %s unavailable (404), switching to next model: %v", model, err)
+		case errors.Is(err, errEmptyGeminiResponse):
+			log.Printf("GeminiAgent.callLLM: model %s returned empty response, switching to next model", model)
+		case geminiRateLimitError(err) != nil:
+			log.Printf("GeminiAgent.callLLM: all keys rate limited on %s", model)
+		case isRetryableGeminiError(err):
+		default:
+			return "", err
 		}
 	}
 	return "", lastErr
@@ -1025,18 +1011,14 @@ func isGeminiTimeout(err error) bool {
 // isRetryableGeminiError reports whether repeating the same request may help:
 // overload and other temporary server-side failures, plus network hiccups.
 func isRetryableGeminiError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) || isGeminiTimeout(err) {
 		return false
 	}
 
 	var apiErr *geminiAPIError
 	if errors.As(err, &apiErr) {
 		switch apiErr.StatusCode {
-		case http.StatusTooManyRequests,
-			http.StatusInternalServerError,
+		case http.StatusInternalServerError,
 			http.StatusBadGateway,
 			http.StatusServiceUnavailable,
 			http.StatusGatewayTimeout:
@@ -1046,7 +1028,7 @@ func isRetryableGeminiError(err error) bool {
 		}
 	}
 
-	// transport level failures: timeouts, resets, DNS
+	// Other transport failures include resets and DNS errors.
 	var netErr net.Error
 	return errors.As(err, &netErr)
 }
@@ -1059,7 +1041,7 @@ func isModelUnavailableGeminiError(err error) bool {
 	return false
 }
 
-func (a *GeminiAgent) executeGenerateContentWithModel(ctx context.Context, model string, reqData GeminiRequest) (string, error) {
+func (a *GeminiAgent) executeGenerateContentWithModel(ctx context.Context, model, apiKey string, reqData GeminiRequest) (string, error) {
 	bContent, err := json.Marshal(reqData)
 	if err != nil {
 		return "", fmt.Errorf("marshal gemini request: %w", err)
@@ -1070,9 +1052,7 @@ func (a *GeminiAgent) executeGenerateContentWithModel(ctx context.Context, model
 		return "", fmt.Errorf("build gemini request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if a.apiKey != "" {
-		req.Header.Set("x-goog-api-key", a.apiKey)
-	}
+	req.Header.Set("x-goog-api-key", apiKey)
 
 	resp, err := a.client.Do(req)
 	if err != nil {

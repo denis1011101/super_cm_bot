@@ -478,11 +478,10 @@ func TestGeminiAgentTryRespond_GuardChecks(t *testing.T) {
 }
 
 func TestGeminiAgentTryRespondImmediate_BasicChecks(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GEMINI_API_KEYS", "")
 	db := setupGeminiDB(t)
 	agent := app.NewGeminiAgent(db, nil)
-	orig := os.Getenv("GEMINI_API_KEY")
-	defer func() { _ = os.Setenv("GEMINI_API_KEY", orig) }()
-	_ = os.Unsetenv("GEMINI_API_KEY")
 
 	now := time.Now()
 
