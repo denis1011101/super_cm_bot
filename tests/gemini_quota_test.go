@@ -49,7 +49,7 @@ func TestNewGeminiAgentAPIKeysEnv(t *testing.T) {
 			})
 			t.Cleanup(func() { http.DefaultTransport = originalTransport })
 
-			agent := app.NewGeminiAgent(nil, nil)
+			agent := app.NewGeminiAgent(nil, nil, "")
 			reply, err := geminiAgentCallLLM(agent, context.Background(), "system", "user", "user", false)
 			if err != nil || reply != "ok" || !slices.Equal(got, tc.want) {
 				t.Fatalf("reply = %q, err = %v, keys = %v, want %v", reply, err, got, tc.want)

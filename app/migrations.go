@@ -115,6 +115,19 @@ var migrations = []Migration{
 	},
 	{
 		ID:   8,
+		Name: "link_gemini_memories_to_telegram_messages",
+		SQL: `
+			ALTER TABLE gemini_memories ADD COLUMN telegram_message_id INTEGER;
+			ALTER TABLE gemini_memories ADD COLUMN telegram_update_id INTEGER;
+			CREATE UNIQUE INDEX idx_gemini_memories_bot_message
+				ON gemini_memories(chat_id, telegram_message_id)
+				WHERE role = 'bot' AND user_id = 0 AND telegram_update_id IS NULL AND telegram_message_id IS NOT NULL;
+			CREATE UNIQUE INDEX idx_gemini_memories_update
+				ON gemini_memories(telegram_update_id);
+			`,
+	},
+	{
+		ID:   9,
 		Name: "create_release_announcements_table",
 		SQL: `
 			CREATE TABLE IF NOT EXISTS release_announcements (
