@@ -126,6 +126,18 @@ var migrations = []Migration{
 				ON gemini_memories(telegram_update_id);
 			`,
 	},
+	{
+		ID:   9,
+		Name: "create_release_announcements_table",
+		SQL: `
+			CREATE TABLE IF NOT EXISTS release_announcements (
+				bot_id INTEGER NOT NULL,
+				chat_id INTEGER NOT NULL,
+				tag TEXT NOT NULL,
+				PRIMARY KEY (bot_id, chat_id, tag)
+			);
+			`,
+	},
 }
 
 // RunMigrations выполняет миграции, которые еще не были применены
