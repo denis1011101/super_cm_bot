@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -100,33 +101,57 @@ func TestBotE2E(t *testing.T) {
 
 	type sentMessage struct {
 		Text            string
+		Emoji           string
 		ReplyParameters string
 	}
 
 	var (
-		sentMessagesMu sync.Mutex
-		sentMessages   []sentMessage
+		sentMessagesMu       sync.Mutex
+		sentMessages         []sentMessage
+		animationUnavailable atomic.Bool
 	)
+	spinResults := make(chan struct{}, 3)
+	waitForSpinResult := func(t *testing.T) {
+		t.Helper()
+		select {
+		case <-spinResults:
+		case <-time.After(5 * time.Second):
+			t.Fatal("expected a /pen result from Telegram")
+		}
+	}
 
 	client := &http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			if strings.Contains(r.URL.Path, "/sendMessage") {
+			if strings.HasSuffix(r.URL.Path, "/sendMessage") || strings.HasSuffix(r.URL.Path, "/sendDice") {
 				if err := r.ParseMultipartForm(1 << 20); err != nil {
 					return nil, err
 				}
-				sentMessagesMu.Lock()
-				sentMessages = append(sentMessages, sentMessage{
+				message := sentMessage{
 					Text:            r.Form.Get("text"),
+					Emoji:           r.Form.Get("emoji"),
 					ReplyParameters: r.Form.Get("reply_parameters"),
-				})
+				}
+				sentMessagesMu.Lock()
+				sentMessages = append(sentMessages, message)
 				sentMessagesMu.Unlock()
+				if strings.Contains(message.Text, "сайз") {
+					spinResults <- struct{}{}
+				}
 			}
 			body := `{"ok":true,"result":{"id":123456,"is_bot":true,"first_name":"TestBot","username":"test_bot"}}`
-			if strings.Contains(r.URL.Path, "/sendMessage") {
+			status := http.StatusOK
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/sendMessage"):
 				body = `{"ok":true,"result":{"message_id":1,"date":0,"chat":{"id":-987654321,"type":"group"},"text":"ok"}}`
+			case strings.HasSuffix(r.URL.Path, "/sendDice"):
+				body = `{"ok":true,"result":{"message_id":2,"date":0,"chat":{"id":-987654321,"type":"group"},"dice":{"emoji":"🎰","value":1}}}`
+				if animationUnavailable.Load() {
+					status = http.StatusBadRequest
+					body = `{"ok":false,"error_code":400,"description":"Bad Request: animation unavailable"}`
+				}
 			}
 			return &http.Response{
-				StatusCode: http.StatusOK,
+				StatusCode: status,
 				Header:     make(http.Header),
 				Body:       io.NopCloser(strings.NewReader(body)),
 				Request:    r,
@@ -207,7 +232,7 @@ func TestBotE2E(t *testing.T) {
 
 	t.Run("FirstPenCommandAfterRegistration", func(t *testing.T) {
 		testutils.SendMessage(t, updates, specificChatID, 44444444, "/pen")
-		time.Sleep(1 * time.Second)
+		waitForSpinResult(t)
 
 		penInfo, err := testutils.ExtractPenInfoFromLogs(t, &logBuffer, "/pen")
 		if err != nil {
@@ -250,8 +275,7 @@ func TestBotE2E(t *testing.T) {
 		// Отправляем команду /pen
 		testutils.SendMessage(t, updates, specificChatID, 33333333, "/pen")
 
-		// Даем время боту обработать команду
-		time.Sleep(1 * time.Second)
+		waitForSpinResult(t)
 
 		// Извлекаем длину из логов
 		penInfo, err := testutils.ExtractPenInfoFromLogs(t, &logBuffer, "/pen")
@@ -269,13 +293,20 @@ func TestBotE2E(t *testing.T) {
 
 		sentMessagesMu.Lock()
 		defer sentMessagesMu.Unlock()
+		animated := false
 		for _, message := range sentMessages[start:] {
 			var reply models.ReplyParameters
-			if json.Unmarshal([]byte(message.ReplyParameters), &reply) == nil && reply.MessageID == 1 {
+			if json.Unmarshal([]byte(message.ReplyParameters), &reply) != nil || reply.MessageID != 1 {
+				continue
+			}
+			if message.Emoji == "🎰" {
+				animated = true
+			}
+			if animated && strings.Contains(message.Text, "сайз") {
 				return
 			}
 		}
-		t.Fatal("expected /pen to reply to Telegram message 1")
+		t.Fatal("expected /pen to reply to the command with 🎰 followed by the result")
 	})
 
 	// Тестирование команды /pen в течение 4 часов
@@ -301,14 +332,15 @@ func TestBotE2E(t *testing.T) {
 	// Тестирование команды /pen после 4 часов
 	t.Run("PenCommandAfter4Hours", func(t *testing.T) {
 		t.Log("Testing /pen command after 4 hours...")
+		animationUnavailable.Store(true)
+		defer animationUnavailable.Store(false)
 		// Обновляем время последнего обновления
 		testutils.ChangeData(t, db, 33333333, specificChatID, map[string]interface{}{"pen_last_update_at": time.Now().Add(-4 * time.Hour)})
 
 		// Отправляем команду /pen
 		testutils.SendMessage(t, updates, specificChatID, 33333333, "/pen")
 
-		// Даем время боту обработать команду
-		time.Sleep(1 * time.Second)
+		waitForSpinResult(t)
 
 		// Извлекаем длину из логов
 		penInfo, err := testutils.ExtractPenInfoFromLogs(t, &logBuffer, "/pen")

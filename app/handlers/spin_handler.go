@@ -1,10 +1,10 @@
 package handlers
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log"
-	mathrand "math/rand"
 	"time"
 
 	"github.com/denis1011101/super_cm_bot/app"
@@ -49,15 +49,11 @@ func HandleSpin(update models.Update, bot *telegram.Bot, db *sql.DB) {
 	result := app.SpinPenSize(pen)
 	log.Printf("Spin result: %+v", result)
 
-	// Holiday multiplier: в период 24 Dec..31 Dec и 1..2 Jan в 2/3 случаев умножаем результат спина на случайный 1..5
-	now := time.Now()
-	isHoliday := (now.Month() == time.December && now.Day() >= 24) || (now.Month() == time.January && now.Day() <= 2)
-	if isHoliday {
-		pos := mathrand.Intn(3) // 0 = no multiplier (1/3), 1..2 = apply multiplier (2/3)
-		if pos != 0 {
-			mul := mathrand.Intn(5) + 1 // 1..5
-			result.Size = result.Size * mul
-			log.Printf("Holiday multiplier applied to spin: x%d (new result.Size=%d)", mul, result.Size)
+	holiday := app.HolidayAt(time.Now())
+	if result.ResultType != "RESET" {
+		if multiplier := holiday.SpinMultiplier(); multiplier > 1 {
+			result.Size *= multiplier
+			log.Printf("Holiday multiplier applied to /pen: x%d (delta=%d)", multiplier, result.Size)
 		}
 	}
 
@@ -71,7 +67,10 @@ func HandleSpin(update models.Update, bot *telegram.Bot, db *sql.DB) {
 
 	//Отправка ответного сообщения
 	sizeLabel := "Твой сайз"
-	if isHoliday {
+	switch holiday {
+	case app.Christmas:
+		sizeLabel = "Твой рождественский сайз"
+	case app.NewYear:
 		sizeLabel = "Твой новогодний сайз"
 	}
 
@@ -114,7 +113,28 @@ func HandleSpin(update models.Update, bot *telegram.Bot, db *sql.DB) {
 	case "ZERO":
 		responseText = fmt.Sprintf("Чеееел... у тебя 0 см прибавилось. %s: %d см", sizeLabel, newSize)
 	}
+	if holiday == app.Christmas {
+		responseText = "🎁 " + responseText
+	}
 
 	log.Printf("Response text: %s", responseText)
-	app.SendMessage(chatID, responseText, bot, update.Message.ID)
+	go sendSpinResult(bot, update.Message, responseText)
+}
+
+func sendSpinResult(bot *telegram.Bot, command *models.Message, text string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	animation, err := bot.SendDice(ctx, &telegram.SendDiceParams{
+		ChatID:              command.Chat.ID,
+		MessageThreadID:     command.MessageThreadID,
+		Emoji:               "🎰",
+		DisableNotification: true,
+		ReplyParameters:     &models.ReplyParameters{MessageID: command.ID},
+	})
+	cancel()
+	if err != nil {
+		log.Printf("Send /pen animation: %v", err)
+	} else if animation.ID > 0 {
+		time.Sleep(2 * time.Second)
+	}
+	app.SendMessage(command.Chat.ID, text, bot, command.ID)
 }

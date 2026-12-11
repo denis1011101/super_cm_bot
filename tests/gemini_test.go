@@ -28,7 +28,7 @@ import (
 func parseTextFromGenericResponse(b []byte) string
 
 //go:linkname getPersonas github.com/denis1011101/super_cm_bot/app.getPersonas
-func getPersonas(userText string) (string, string)
+func getPersonas(userText string, now time.Time) (string, string)
 
 //go:linkname memorySpeakerName github.com/denis1011101/super_cm_bot/app.memorySpeakerName
 func memorySpeakerName(user *models.User) string
@@ -128,7 +128,7 @@ func TestParseTextFromGenericResponse_ExtraAndFallbackCases(t *testing.T) {
 }
 
 func TestGetPersonas_FlirtyOnly(t *testing.T) {
-	sys, user := getPersonas("Привет")
+	sys, user := getPersonas("Привет", time.Now())
 	if sys == "" {
 		t.Fatalf("system instruction should not be empty")
 	}

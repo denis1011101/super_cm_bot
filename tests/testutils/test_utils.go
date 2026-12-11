@@ -99,7 +99,7 @@ func ExtractPenInfoFromLogs(t *testing.T, logBuffer interface{ String() string }
 
 	switch mode {
 	case "/pen":
-		re = regexp.MustCompile(`Updated pen size: (\d+)`)
+		re = regexp.MustCompile(`Updated pen size: (-?\d+)`)
 		matches := re.FindAllStringSubmatch(logs, -1)
 		if len(matches) == 0 {
 			t.Fatalf("Failed to extract pen_length from logs: %v", logs)

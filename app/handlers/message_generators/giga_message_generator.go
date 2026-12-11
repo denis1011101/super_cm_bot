@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"math/rand"
 	"strings"
+
+	"github.com/denis1011101/super_cm_bot/app"
 )
 
 func firstGigaSetHoliday(username string, diffSize int, newSize int) string {
@@ -99,9 +101,12 @@ func gigaSetsFabricHoliday() []func(username string, diffSize int, newSize int) 
 	}
 }
 
-func GetRandomGigaMessage(username string, diffSize int, newSize int, isHoliday bool) string {
+func GetRandomGigaMessage(username string, diffSize int, newSize int, holiday app.Holiday) string {
 	messageSets := gigaMesasgeSets
-	if isHoliday {
+	switch holiday {
+	case app.Christmas:
+		return fmt.Sprintf("🔔 Колокольчики прозвенели, рождественский гигачад найден!\n🎁 @%s, тебе выпало +%d см. Теперь у тебя %d см.", username, diffSize, newSize)
+	case app.NewYear:
 		messageSets = gigaMesasgeSetsHoliday
 	}
 	spin := rand.Intn(len(messageSets))
@@ -109,8 +114,11 @@ func GetRandomGigaMessage(username string, diffSize int, newSize int, isHoliday 
 	return message
 }
 
-func GetSkipGigaMessage(isHoliday bool) string {
-	if isHoliday {
+func GetSkipGigaMessage(holiday app.Holiday) string {
+	switch holiday {
+	case app.Christmas:
+		return "🎅 Санта забрал мешок с сантиметрами. Сегодня обойдёмся без гигачада. С Рождеством!"
+	case app.NewYear:
 		return "Я блять тут альфа! +10 000 к моему хую! Так что пошли нахуй 👿 С новым годом!"
 	}
 	return "Я блять тут альфа! +10 000 к моему хую! Так что пошли нахуй 👿"

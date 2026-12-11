@@ -77,8 +77,7 @@ func ChooseGiga(update models.Update, bot *telegram.Bot, db *sql.DB) {
 }
 
 func chooseGiga(db *sql.DB, chatID int64) (string, bool) {
-	now := time.Now()
-	isHoliday := (now.Month() == time.December && now.Day() >= 24) || (now.Month() == time.January && now.Day() <= 2)
+	holiday := app.HolidayAt(time.Now())
 
 	// Проводим ролл на пропуск выбора гигачада дня
 	if app.SpinSkipAction() {
@@ -86,7 +85,7 @@ func chooseGiga(db *sql.DB, chatID int64) (string, bool) {
 			log.Printf("Error updating giga last update: %v", err)
 			return "", false
 		}
-		return messagegenerators.GetSkipGigaMessage(isHoliday), true
+		return messagegenerators.GetSkipGigaMessage(holiday), true
 	}
 
 	// Преобразование penNames в список объектов Member
@@ -163,15 +162,10 @@ func chooseGiga(db *sql.DB, chatID int64) (string, bool) {
 
 	addSize = normalizeGigaAddSize(addSize)
 
-	// Holiday multiplier: в период 24 Dec..31 Dec и 1..2 Jan в 2/3 случаев умножаем addSize на случайный 1..5
-	if isHoliday {
-        pos := mathrand.Intn(3) // 0 = no multiplier (1/3), 1..2 = apply multiplier (2/3)
-        if pos != 0 {
-            mul := mathrand.Intn(5) + 1 // 1..5
-            addSize = addSize * mul
-            log.Printf("Holiday multiplier applied: x%d", mul)
-        }
-    }
+	if multiplier := holiday.SpinMultiplier(); multiplier > 1 {
+		addSize *= multiplier
+		log.Printf("Holiday multiplier applied to /giga: x%d", multiplier)
+	}
 
     log.Printf("Calculated addSize: %d (formula #%d: %s)", addSize, formula, formulaName)
 	
@@ -183,5 +177,5 @@ func chooseGiga(db *sql.DB, chatID int64) (string, bool) {
 		return "", false
 	}
 
-	return messagegenerators.GetRandomGigaMessage(randomMember.Name, addSize, newSize, isHoliday), true
+	return messagegenerators.GetRandomGigaMessage(randomMember.Name, addSize, newSize, holiday), true
 }

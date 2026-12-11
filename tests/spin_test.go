@@ -9,6 +9,31 @@ import (
 	_ "github.com/denis1011101/super_cm_bot/app" // для go:linkname
 )
 
+func TestHolidayAt(t *testing.T) {
+	tests := []struct {
+		date string
+		want app.Holiday
+	}{
+		{"2026-12-23", app.NoHoliday},
+		{"2026-12-24", app.Christmas},
+		{"2026-12-25", app.Christmas},
+		{"2026-12-26", app.NewYear},
+		{"2026-12-31", app.NewYear},
+		{"2027-01-01", app.NewYear},
+		{"2027-01-02", app.NewYear},
+		{"2027-01-03", app.NoHoliday},
+	}
+	for _, tt := range tests {
+		now, err := time.Parse(time.DateOnly, tt.date)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := app.HolidayAt(now); got != tt.want {
+			t.Errorf("HolidayAt(%s) = %v, want %v", tt.date, got, tt.want)
+		}
+	}
+}
+
 //go:linkname appNeedReset github.com/denis1011101/super_cm_bot/app.needReset
 func appNeedReset(pen app.Pen) bool
 
