@@ -1,12 +1,14 @@
 package tests
 
 import (
+	"database/sql"
+	"strings"
 	"testing"
 	"time"
 	_ "unsafe"
 
 	"github.com/denis1011101/super_cm_bot/app"
-	_ "github.com/denis1011101/super_cm_bot/app" // для go:linkname
+	_ "github.com/denis1011101/super_cm_bot/app/handlers" // для go:linkname
 )
 
 func TestHolidayAt(t *testing.T) {
@@ -34,8 +36,11 @@ func TestHolidayAt(t *testing.T) {
 	}
 }
 
-//go:linkname appNeedReset github.com/denis1011101/super_cm_bot/app.needReset
-func appNeedReset(pen app.Pen) bool
+//go:linkname spinWithRoll github.com/denis1011101/super_cm_bot/app.spinWithRoll
+func spinWithRoll(pen app.Pen, roll int, diffOnly bool) app.SpinpenResult
+
+//go:linkname spinPen github.com/denis1011101/super_cm_bot/app/handlers.spinPen
+func spinPen(db *sql.DB, userID, chatID int64, holiday app.Holiday, spin func(app.Pen) app.SpinpenResult) (string, error)
 
 // TestSpinAddPenSize_AlwaysNonNegative — SpinAddPenSize (для /giga) никогда не возвращает отрицательный Size.
 func TestSpinAddPenSize_AlwaysNonNegative(t *testing.T) {
@@ -92,7 +97,7 @@ func TestSpinDiffPenSize_ProducesNegativeResults(t *testing.T) {
 
 // TestSpinPenSize_ResultTypes — SpinPenSize возвращает только допустимые типы.
 func TestSpinPenSize_ResultTypes(t *testing.T) {
-	allowed := map[string]bool{"ADD": true, "DIFF": true, "ZERO": true, "RESET": true}
+	allowed := map[string]bool{"ADD": true, "DIFF": true, "ZERO": true, "RESET": true, "SWAP": true}
 	pen := app.Pen{Size: 10, LastUpdateTime: time.Now()}
 	for i := 0; i < 200; i++ {
 		result := app.SpinPenSize(pen)
@@ -102,54 +107,93 @@ func TestSpinPenSize_ResultTypes(t *testing.T) {
 	}
 }
 
-// TestSpinPenSize_ResetSetsNegativeFullSize — при ResultType=RESET размер обнуляется:
-// result.Size == -pen.Size, то есть newSize после применения == 0.
-func TestSpinPenSize_ResetSetsNegativeFullSize(t *testing.T) {
-	// needReset срабатывает при size ~0: min = size*10000, чем меньше size, тем выше шанс.
-	// При size=0 needReset почти всегда true, но calculateResult проверяет !needAdd && needReset,
-	// что выполняется в SpinPenSize.
-	pen := app.Pen{Size: 0, LastUpdateTime: time.Now()}
-	gotReset := false
-	for i := 0; i < 300; i++ {
-		result := app.SpinPenSize(pen)
-		if result.ResultType == "RESET" {
-			gotReset = true
-			if result.Size != -pen.Size {
-				t.Errorf("RESET: expected Size=%d (= -pen.Size), got %d", -pen.Size, result.Size)
-			}
+func TestPenRollBoundaries(t *testing.T) {
+	pen := app.Pen{Size: 45}
+	for _, roll := range []int{9_810_001, 9_900_000} {
+		if got := spinWithRoll(pen, roll, false); got.ResultType != "SWAP" {
+			t.Errorf("roll %d: want SWAP, got %+v", roll, got)
+		}
+		if got := spinWithRoll(pen, roll, true); got.ResultType == "SWAP" {
+			t.Errorf("/unh should never swap on roll %d", roll)
 		}
 	}
-	// RESET при size=0 ожидается часто, но не требуем обязательного появления —
-	// функция вероятностная. Если таки встретился — проверили правильность поля Size.
-	_ = gotReset
+	if got := spinWithRoll(pen, 9_810_000, false); got.ResultType == "SWAP" || got.ResultType == "RESET" {
+		t.Errorf("expected ordinary spin, got %+v", got)
+	}
+	for _, diffOnly := range []bool{false, true} {
+		got := spinWithRoll(pen, 9_900_001, diffOnly)
+		if got.ResultType != "RESET" || got.Size != -pen.Size {
+			t.Errorf("expected full reset, got %+v", got)
+		}
+	}
+	for _, size := range []int{991, 1000, 1001} {
+		if got := app.SpinPenSize(app.Pen{Size: size}); got.ResultType != "RESET" || got.Size != -size {
+			t.Errorf("size %d: expected guaranteed reset, got %+v", size, got)
+		}
+	}
 }
 
-// TestNeedReset_ProbabilityGrowsWithSize — чем больше size, тем выше шанс reset.
-// Логика: min = size*10000, диапазон [min, 10M]; при size=1000 min=10M → всегда > magicNumber.
-// При size=0 диапазон [0, 10M] → шанс reset ≈1%.
-func TestNeedReset_ProbabilityGrowsWithSize(t *testing.T) {
-	penSmall := app.Pen{Size: 0}  // шанс reset ≈1%
-	penLarge := app.Pen{Size: 1000} // шанс reset = 100% (min=max=10M > magicNumber=9.9M)
-
-	smallResets := 0
-	largeResets := 0
-	const n = 100
-	for i := 0; i < n; i++ {
-		if appNeedReset(penSmall) {
-			smallResets++
-		}
-		if appNeedReset(penLarge) {
-			largeResets++
+func TestPenSwap(t *testing.T) {
+	t.Chdir(t.TempDir())
+	db, err := app.InitDB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	exec := func(query string) {
+		t.Helper()
+		if _, err := db.Exec(query); err != nil {
+			t.Fatal(err)
 		}
 	}
-
-	// При size=1000 reset должен быть всегда
-	if largeResets != n {
-		t.Errorf("expected needReset=true always for size=1000, got %d/%d", largeResets, n)
+	read := func(id int64) app.Pen {
+		t.Helper()
+		pen, err := app.GetUserPen(db, id, 42)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pen
 	}
-	// При size=0 reset редок (≈1%), точно не каждый раз
-	if smallResets >= n {
-		t.Errorf("expected needReset to be rare for size=0, got %d/%d", smallResets, n)
+	swap := func(pen app.Pen) app.SpinpenResult { return spinWithRoll(pen, 9_850_000, false) }
+	exec(`INSERT INTO pens (tg_pen_id, tg_chat_id, pen_name, pen_length, is_active, pen_last_update_at)
+		VALUES (1, 42, 'alice', 23, FALSE, NULL),
+		       (2, 42, 'bob', 71, TRUE, '2026-01-01 10:00:00'),
+		       (3, 42, 'inactive', 88, FALSE, NULL),
+		       (4, 99, 'elsewhere', 99, TRUE, NULL)`)
+
+	before := read(2)
+	exec(`CREATE TRIGGER reject_swap BEFORE UPDATE ON pens WHEN OLD.tg_pen_id = 2
+		BEGIN SELECT RAISE(IGNORE); END`)
+	if _, err := spinPen(db, 1, 42, app.NoHoliday, swap); err == nil {
+		t.Fatal("expected partner write to fail")
+	}
+	if got := read(1); got.Size != 23 || !got.LastUpdateTime.IsZero() {
+		t.Fatalf("failed swap spent a spin: %+v", got)
+	}
+	exec("DROP TRIGGER reject_swap")
+
+	reply, err := spinPen(db, 1, 42, app.Christmas, swap)
+	if err != nil || !strings.Contains(reply, "сайз: 71 см") || !strings.Contains(reply, "@bob забирает твои 23 см") {
+		t.Fatalf("unexpected swap reply %q, err=%v", reply, err)
+	}
+	if got := read(1); got.Size != 71 || got.LastUpdateTime.IsZero() {
+		t.Fatalf("initiator after swap: %+v", got)
+	}
+	if got := read(2); got.Size != 23 || !got.LastUpdateTime.Equal(before.LastUpdateTime) {
+		t.Fatalf("partner after swap: %+v", got)
+	}
+	if reply, err := spinPen(db, 1, 42, app.NoHoliday, swap); err != nil || reply != "" {
+		t.Fatalf("cooldown should block second swap: %q, %v", reply, err)
+	}
+
+	exec("UPDATE pens SET is_active = FALSE WHERE tg_pen_id = 2")
+	exec("UPDATE pens SET pen_last_update_at = NULL WHERE tg_pen_id = 1")
+	reply, err = spinPen(db, 1, 42, app.NoHoliday, swap)
+	if err != nil || !strings.Contains(reply, "сайз") || strings.Contains(reply, "🔄") {
+		t.Fatalf("expected ordinary spin with no partner: %q, %v", reply, err)
+	}
+	if got := read(1); got.Size < 66 || got.Size > 76 || got.LastUpdateTime.IsZero() {
+		t.Fatalf("unexpected fallback spin: %+v", got)
 	}
 }
 

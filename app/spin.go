@@ -16,34 +16,50 @@ type SpinpenResult struct {
 	Size       int
 }
 
+const (
+	maxRoll    = 10_000_000
+	resetRange = 100_000
+	swapRange  = resetRange * 9 / 10
+)
+
 func SpinPenSize(pen Pen) SpinpenResult {
-	log.Printf("SpinPenSize called with pen: %+v", pen)
-	result := calculateResult(pen, false, false)
-	log.Printf("SpinPenSize result: %+v", result)
-	return result
+	return spinWithRoll(pen, rollForPen(pen), false)
 }
 
-func SpinAddPenSize(pen Pen) SpinpenResult {
-	log.Printf("SpinAddPenSize called with pen: %+v", pen)
-	result := calculateResult(pen, true, false)
-	log.Printf("SpinAddPenSize result: %+v", result)
-	return result
+func SpinAddPenSize(_ Pen) SpinpenResult {
+	return calculateResult(true, false)
 }
 
 func SpinDiffPenSize(pen Pen) SpinpenResult {
-	log.Printf("SpinDiffPenSize called with pen: %+v", pen)
-	result := calculateResult(pen, false, true)
-	log.Printf("SpinDiffPenSize result: %+v", result)
-	return result
+	return spinWithRoll(pen, rollForPen(pen), true)
 }
 
-func calculateResult(pen Pen, needAdd bool, needDiff bool) SpinpenResult {
-	log.Printf("calculateResult called with pen: %+v, needAdd: %v, needDiff: %v", pen, needAdd, needDiff)
-	if !needAdd && needReset(pen) {
-		log.Printf("Resetting pen: %+v", pen)
-		return SpinpenResult{ResultType: "RESET", Size: -pen.Size}
+func rollForPen(pen Pen) int {
+	if pen.Size >= 1000 {
+		return maxRoll
 	}
+	lower := pen.Size * 10_000
+	return lower + rand.Intn(maxRoll-lower+1)
+}
 
+// Один бросок сохраняет прежний шанс обнуления. Обмен доступен только в /pen.
+func spinWithRoll(pen Pen, roll int, diffOnly bool) SpinpenResult {
+	switch {
+	case roll > maxRoll-resetRange:
+		return SpinpenResult{ResultType: "RESET", Size: -pen.Size}
+	case !diffOnly && roll > maxRoll-resetRange-swapRange:
+		return SpinpenResult{ResultType: "SWAP"}
+	default:
+		return calculateResult(false, diffOnly)
+	}
+}
+
+// SpinRegularPenSize используется, когда в чате не с кем меняться.
+func SpinRegularPenSize() SpinpenResult {
+	return calculateResult(false, false)
+}
+
+func calculateResult(needAdd bool, needDiff bool) SpinpenResult {
 	min := -10000000
 	if needAdd {
 		min = 0
@@ -92,22 +108,6 @@ func calculateResult(pen Pen, needAdd bool, needDiff bool) SpinpenResult {
 		log.Printf("Result type: ADD, size: %d", size)
 		return SpinpenResult{ResultType: "ADD", Size: size}
 	}
-}
-
-const magicNumber = 9900000
-
-func needReset(pen Pen) bool {
-	min := pen.Size * 10000
-	max := 10000000
-	randomNumber := rand.Intn(max-min+1) + min
-	// Вычисляем шанс обнуления
-    possible := max - min + 1
-    resetChance := float64(max - magicNumber) / float64(possible) * 100
-    log.Printf("Random number for reset check: %d", randomNumber)
-    log.Printf("Chance to reset (need randomNumber > %d): %.5f%%", magicNumber, resetChance)
-	needReset := randomNumber > magicNumber
-	log.Printf("Need reset: %v", needReset)
-	return needReset
 }
 
 func calculateRandSize(randomInt int) int {

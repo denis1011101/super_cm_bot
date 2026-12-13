@@ -227,6 +227,45 @@ func UpdateUserPen(db *sql.DB, userID int64, chatID int64, newSize int) error {
 	return nil
 }
 
+// SwapUserPen меняет размеры двух игроков. Только инициатор тратит свой спин.
+// Если в чате нет другого активного игрока, возвращает sql.ErrNoRows.
+func SwapUserPen(db *sql.DB, userID, chatID int64, currentSize int) (Member, int, error) {
+	tx, err := db.Begin()
+	if err != nil {
+		return Member{}, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var partner Member
+	var newSize int
+	err = tx.QueryRow(`
+		SELECT tg_pen_id, COALESCE(pen_name, ''), pen_length FROM pens
+		WHERE tg_chat_id = ? AND tg_pen_id != ? AND is_active = TRUE
+		ORDER BY RANDOM() LIMIT 1`, chatID, userID).Scan(&partner.ID, &partner.Name, &newSize)
+	if err != nil {
+		return Member{}, 0, err
+	}
+
+	res, err := tx.Exec(`
+		UPDATE pens SET
+			pen_length = CASE WHEN tg_pen_id = ? THEN ? ELSE ? END,
+			pen_last_update_at = CASE WHEN tg_pen_id = ? THEN ? ELSE pen_last_update_at END,
+			is_active = TRUE
+		WHERE tg_chat_id = ? AND ((tg_pen_id = ? AND pen_length = ?) OR tg_pen_id = ?)`,
+		userID, newSize, currentSize, userID, time.Now(), chatID, userID, currentSize, partner.ID)
+	if err != nil {
+		return Member{}, 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return Member{}, 0, err
+	}
+	if n != 2 {
+		return Member{}, 0, fmt.Errorf("swap: expected to update 2 players, updated %d", n)
+	}
+	return partner, newSize, tx.Commit()
+}
+
 // GetGigaLastUpdateTime получает время последнего обновления для команды /giga
 func GetGigaLastUpdateTime(db *sql.DB, chatID int64) (time.Time, error) {
 	var lastUpdateText sql.NullString

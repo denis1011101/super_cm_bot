@@ -66,6 +66,9 @@ The bot supports the following commands:
 - `/memory`        - show what AI remembers about you in this chat
 - `/forgetme`      - delete what AI remembers about you in this chat
 
+A `/pen` spin can swap your entire length with a random active player in the same chat.
+At 5 cm, the odds are about 0.9% for a swap and 1% for a reset. Only your cooldown
+restarts. If nobody else is active, you get a regular spin instead.
 
 ## Administrative
 

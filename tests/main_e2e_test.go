@@ -287,12 +287,18 @@ func TestBotE2E(t *testing.T) {
 		// Проверяем результат в базе данных
 		testutils.CheckPenLength(t, db, 33333333, nil, penLength)
 
-		// Проверяем результат остальных пользователей в базе данных
-		testutils.CheckPenLength(t, db, 11111111, nil, 5)
-		testutils.CheckPenLength(t, db, 22222222, nil, 3)
-
 		sentMessagesMu.Lock()
 		defer sentMessagesMu.Unlock()
+		// Оба первых спина начинались с 5 см. При обмене партнёр получает эти 5 см.
+		expectedSecond := int64(3)
+		for _, message := range sentMessages {
+			if strings.Contains(message.Text, "🔄") && strings.Contains(message.Text, "@testuser2") {
+				expectedSecond = 5
+			}
+		}
+		testutils.CheckPenLength(t, db, 11111111, nil, 5)
+		testutils.CheckPenLength(t, db, 22222222, nil, expectedSecond)
+
 		animated := false
 		for _, message := range sentMessages[start:] {
 			var reply models.ReplyParameters

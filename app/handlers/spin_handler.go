@@ -29,43 +29,55 @@ func HandleSpin(update models.Update, bot *telegram.Bot, db *sql.DB) {
 		registerBot(update, bot, db, true)
 	}
 
-	// Получение текущего размера пениса пользователя
-	pen, err := app.GetUserPen(db, userID, chatID)
+	responseText, err := spinPen(db, userID, chatID, app.HolidayAt(time.Now()), app.SpinPenSize)
 	if err != nil {
-		log.Printf("Error querying pen size: %v", err)
+		log.Printf("Error spinning pen: %v", err)
 		return
 	}
-
-	log.Printf("Current pen size for tg_pen_id %d in chat_id %d: %d", userID, chatID, pen.Size)
-
-	// Проверка времени последнего обновления
-	shouldReturn := checkIsSpinNotLegal(pen.LastUpdateTime)
-	if shouldReturn {
+	if responseText == "" {
 		app.SendMessage(chatID, "Могу только по губам поводить. Приходи позже...", bot, update.Message.ID)
 		return
 	}
+	log.Printf("Response text: %s", responseText)
+	go sendSpinResult(bot, update.Message, responseText)
+}
 
-	// Выполнение спина
-	result := app.SpinPenSize(pen)
-	log.Printf("Spin result: %+v", result)
+func spinPen(db *sql.DB, userID, chatID int64, holiday app.Holiday, spin func(app.Pen) app.SpinpenResult) (string, error) {
+	// /giga и /unh тоже меняют размеры. Не даём им затереть результат обмена.
+	selectionMu.Lock()
+	defer selectionMu.Unlock()
 
-	holiday := app.HolidayAt(time.Now())
-	if result.ResultType != "RESET" {
-		if multiplier := holiday.SpinMultiplier(); multiplier > 1 {
-			result.Size *= multiplier
-			log.Printf("Holiday multiplier applied to /pen: x%d (delta=%d)", multiplier, result.Size)
+	pen, err := app.GetUserPen(db, userID, chatID)
+	if err != nil {
+		return "", err
+	}
+	if checkIsSpinNotLegal(pen.LastUpdateTime) {
+		return "", nil
+	}
+
+	result := spin(pen)
+	var partner app.Member
+	var newSize int
+	if result.ResultType == "SWAP" {
+		partner, newSize, err = app.SwapUserPen(db, userID, chatID, pen.Size)
+		if err == sql.ErrNoRows {
+			result = app.SpinRegularPenSize()
+		} else if err != nil {
+			return "", err
 		}
 	}
-
-	// Обновление размера  и времени последнего обновления в базе данных
-	newSize := pen.Size + result.Size
-	if err := app.UpdateUserPen(db, userID, chatID, newSize); err != nil {
-		log.Printf("Error updating pen size: %v", err)
-		return
+	if result.ResultType != "SWAP" {
+		if result.ResultType != "RESET" {
+			result.Size *= holiday.SpinMultiplier()
+		}
+		newSize = pen.Size + result.Size
+		if err := app.UpdateUserPen(db, userID, chatID, newSize); err != nil {
+			return "", err
+		}
 	}
+	log.Printf("Spin result for %d in chat %d: %+v", userID, chatID, result)
 	log.Printf("Updated pen size: %d", newSize)
 
-	//Отправка ответного сообщения
 	sizeLabel := "Твой сайз"
 	switch holiday {
 	case app.Christmas:
@@ -108,6 +120,12 @@ func HandleSpin(update models.Update, bot *telegram.Bot, db *sql.DB) {
 			// Обработка больших потерь
 			responseText = fmt.Sprintf("%d — серьёзный удар, но ты всё ещё в игре. %s: %d см", result.Size, sizeLabel, newSize)
 		}
+	case "SWAP":
+		name := "@" + partner.Name
+		if partner.Name == "" {
+			name = fmt.Sprintf("игрок %d", partner.ID)
+		}
+		responseText = fmt.Sprintf("🔄 Обмен сантиметрами! %s: %d см. %s забирает твои %d см", sizeLabel, newSize, name, pen.Size)
 	case "RESET":
 		responseText = fmt.Sprintf("Теперь ты просто пезда. %s: %d см", sizeLabel, newSize)
 	case "ZERO":
@@ -117,8 +135,7 @@ func HandleSpin(update models.Update, bot *telegram.Bot, db *sql.DB) {
 		responseText = "🎁 " + responseText
 	}
 
-	log.Printf("Response text: %s", responseText)
-	go sendSpinResult(bot, update.Message, responseText)
+	return responseText, nil
 }
 
 func sendSpinResult(bot *telegram.Bot, command *models.Message, text string) {
